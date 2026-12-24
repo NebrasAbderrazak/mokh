@@ -1,0 +1,8 @@
+{
+	admin off
+}
+{$DOMAIN} {
+	encode zstd gzip
+	redir / /app
+	reverse_proxy 127.0.0.1:{$PORT}
+}

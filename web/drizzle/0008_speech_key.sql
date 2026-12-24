@@ -1,0 +1,1 @@
+ALTER TABLE "settings" ADD COLUMN "speech_key_enc" text;

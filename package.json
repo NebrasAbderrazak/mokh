@@ -1,0 +1,12 @@
+{
+  "name": "el-mokh",
+  "private": true,
+  "description": "El Mokh: your own second brain, on your own server.",
+  "license": "AGPL-3.0-only",
+  "workspaces": ["mokh", "web"],
+  "scripts": {
+    "dev": "npm --workspace web run dev",
+    "setup": "npm --workspace web run setup",
+    "typecheck": "npm --workspace web run typecheck"
+  }
+}

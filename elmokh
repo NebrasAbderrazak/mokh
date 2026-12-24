@@ -1,0 +1,371 @@
+#!/bin/bash
+# El Mokh on your own server. Run it from its folder, as root:
+#   sudo ./elmokh install          first time (asks for your domain)
+#   sudo ./elmokh help             everything else
+set -euo pipefail
+TMP=; trap '[ -z "$TMP" ] || rm -rf "$TMP"' EXIT
+cd "$(dirname "$(readlink -f "$0")")"
+
+say()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
+note() { printf '  %s\n' "$*"; }
+die()  { printf '\n\033[31mStopped:\033[0m %s\n' "$1" >&2; shift; for l in "$@"; do printf '  %s\n' "$l" >&2; done; exit 1; }
+ask()  { local a; read -rp "$1 [y/N] " a </dev/tty || return 1; [[ $a =~ ^[Yy] ]]; }
+get()  { sed -n "s/^$1=//p" .env 2>/dev/null | tail -1; }
+put()  { ( umask 077; { grep -v "^$1=" .env 2>/dev/null || true; echo "$1=$2"; } > .env.new; mv .env.new .env ); }
+dc()   { if [ "$(get HTTPS)" = own ]; then docker compose --profile https "$@"; else docker compose "$@"; fi; }
+installed() { [ -n "$(get ENCRYPTION_KEY)" ] || die "El Mokh isn't installed yet." "Run:  sudo ./elmokh install"; }
+listening() { [ -n "$(ss -Hltn "sport = :$1")" ]; }
+answers()   { [ "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "http://127.0.0.1:$(get PORT)/app/login" || true)" = 200 ]; }
+
+wait_app() {
+  for _ in $(seq 1 60); do answers && return 0; sleep 2; done
+  return 1
+}
+
+check_server() {
+  . /etc/os-release
+  case " $ID ${ID_LIKE:-} " in *" ubuntu "*|*" debian "*) ;; *) die "This installer is for Ubuntu or Debian. This server runs ${PRETTY_NAME:-something else}." ;; esac
+  command -v curl >/dev/null && command -v ss >/dev/null || { apt-get update -qq; apt-get install -y -qq curl iproute2 >/dev/null; }
+}
+
+check_room() {
+  local mem free
+  # What is free now, with swap: other programs on the server keep theirs. The build took 750 to 950 MB when measured.
+  mem=$(awk '/^(MemAvailable|SwapFree)/ {s+=$2} END {print int(s/1024)}' /proc/meminfo)
+  [ "$mem" -ge 1000 ] || die "Not enough free memory to build the app: ${mem} MB, it needs about 1000." \
+    "Add 2 GB of swap (space on the disk used as extra memory), then run the installer again:" \
+    "  sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile" \
+    "  sudo mkswap /swapfile && sudo swapon /swapfile" \
+    "  echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab"
+  free=$(df -Pm . | awk 'NR==2 {print $4}')
+  [ "$free" -ge 6000 ] || die "Not enough free disk: ${free} MB, it needs about 6000."
+}
+
+check_docker() {
+  if docker compose version >/dev/null 2>&1; then return; fi
+  if command -v docker >/dev/null; then
+    die "Docker is here, but without 'docker compose'." "Install that part, then run this again:" \
+      "  sudo apt install docker-compose-v2      (Docker from Ubuntu)" "  sudo apt install docker-compose-plugin  (Docker from docker.com)"
+  fi
+  say "Installing Docker (from your system's own packages)"
+  apt-get update -qq
+  local compose=docker-compose-v2
+  apt-cache show "$compose" >/dev/null 2>&1 || compose=docker-compose
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io "$compose" >/dev/null
+  apt-get install -y -qq docker-buildx >/dev/null 2>&1 || true
+  systemctl enable --now docker >/dev/null 2>&1 || true
+  docker compose version >/dev/null 2>&1 || die "Docker didn't install properly." "Follow https://docs.docker.com/engine/install/ and run this again."
+}
+
+check_domain() {
+  local d=$1 ips mine ip
+  [[ $d =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$ ]] || die "\"$d\" doesn't look like a domain." "Write it without https://, for example:  mokh.example.com"
+  ips=$(getent ahosts "$d" | awk '{print $1}' | sort -u || true)
+  mine=" $(hostname -I) "
+  for ip in $ips; do [[ $mine == *" $ip "* ]] && return 0; done
+  if [ -z "$ips" ]; then note "$d doesn't point anywhere yet."; else note "$d points to: $(echo $ips)"; fi
+  note "This server's own addresses: $(hostname -I)"
+  note "They should match. (Normal differences: Cloudflare in front, or a host such as AWS that hides the public address.)"
+  ask "Continue anyway?" || die "Set the domain's A record to this server's address, wait a few minutes, and run this again."
+}
+
+build() {
+  local id; id=$(git -c safe.directory="$PWD" rev-parse --short HEAD 2>/dev/null || echo local)
+  say "Building El Mokh (about 3 to 10 minutes, only at install and update)"
+  BUILD_ID="$id-$(date +%s)" docker compose build -q app || die "The build failed. The reason is just above." \
+    "Most often the server ran out of memory or lost its connection. Run the same command again."
+}
+
+open_firewall() { # only the two web doors, and only when ufw is on
+  command -v ufw >/dev/null || return 0
+  [[ $(ufw status) == *"Status: active"* ]] || return 0
+  note "Opening ports 80 and 443 in the firewall (ufw)."
+  ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null
+}
+
+# Off unless someone says yes: with an Anthropic key every search costs money.
+choose_search() {
+  [ -z "$(get WEB_SEARCH)" ] || return 0
+  say "May Mokh search the internet when you ask for something that is there?"
+  note "With an Anthropic key this costs extra: 10 US dollars per 1,000 searches, plus the text he reads."
+  note "One question takes 1 to 6 searches. You can change it later:  sudo ./elmokh search on   (or off)"
+  if ask "Turn internet search on?"; then put WEB_SEARCH 1; else put WEB_SEARCH 0; fi
+}
+
+nightly() {
+  cat > /etc/systemd/system/elmokh-backup.service <<UNIT
+[Unit]
+Description=El Mokh nightly backup
+[Service]
+Type=oneshot
+ExecStart=$PWD/elmokh backup nightly
+UNIT
+  cat > /etc/systemd/system/elmokh-backup.timer <<'UNIT'
+[Unit]
+Description=El Mokh nightly backup
+[Timer]
+OnCalendar=*-*-* 03:30
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload && systemctl enable --now elmokh-backup.timer >/dev/null 2>&1 || note "No nightly backup: this system has no systemd. Run 'sudo ./elmokh backup' yourself."
+}
+
+cmd_install() {
+  check_server
+  local domain=${1:-$(get DOMAIN)} port
+  if [ -z "$domain" ]; then read -rp "Your domain for El Mokh (for example mokh.example.com): " domain </dev/tty; fi
+  domain=$(echo "$domain" | tr 'A-Z' 'a-z' | tr -d ' ')
+  check_domain "$domain"
+  check_room
+  check_docker
+  # Never replace secrets that already exist: the saved data can't be read without them.
+  if [ -z "$(get ENCRYPTION_KEY)" ] && docker volume inspect elmokh_db >/dev/null 2>&1; then
+    die "There is El Mokh data on this server, but its keys (.env) are gone." \
+      "Put the old .env back, or restore a backup, which has the keys inside. To start from nothing:  sudo ./elmokh uninstall --delete-data"
+  fi
+  put DOMAIN "$domain"
+  # Is another web server already using the web ports? Then leave it alone.
+  if [ -z "$(get HTTPS)" ]; then
+    if listening 80 || listening 443; then put HTTPS other; else put HTTPS own; fi
+  fi
+  if [ -z "$(get PORT)" ]; then
+    port=3210; while listening $port; do port=$((port + 1)); done
+    put PORT $port
+  fi
+  if [ -z "$(get ENCRYPTION_KEY)" ]; then
+    say "Creating your secret keys"
+    { docker pull -q node:24-slim >/dev/null && ( umask 077; docker run --rm -i node:24-slim node --input-type=module - < install/secrets.mjs > .env.secrets ); } || { rm -f .env.secrets; die "Couldn't download the first part of Docker's images. Check the server's connection and run this again."; }
+    cat .env.secrets >> .env; rm -f .env.secrets
+  fi
+  choose_search
+  chmod 600 .env
+  build
+  say "Downloading the database, then starting"
+  dc --progress quiet up -d --remove-orphans || die "It didn't start. The reason is just above." "Look at:  sudo ./elmokh logs"
+  wait_app || die "El Mokh started but doesn't answer." "Look at:  sudo ./elmokh logs"
+  nightly
+  if [ "$(get HTTPS)" = own ]; then
+    open_firewall
+    note "Getting the HTTPS certificate..."
+    local ok=; for _ in $(seq 1 45); do
+      if [ "$(curl -sk -o /dev/null -m 5 -w '%{http_code}' --resolve "$domain:443:127.0.0.1" "https://$domain/app/login" || true)" = 200 ]; then ok=1; break; fi; sleep 2; done
+    if [ -z "$ok" ]; then
+      say "El Mokh runs, but there is no HTTPS certificate yet."
+      note "Check that $domain points to this server, and that your hosting company's firewall lets ports 80 and 443 in."
+      note "It keeps trying by itself. To see why it fails:  sudo ./elmokh logs https"
+    fi
+    finish
+  else
+    say "El Mokh runs. One more step: your web server."
+    note "This server already has a web server on port 80 or 443, so I left it alone."
+    note "El Mokh waits behind it, on 127.0.0.1:$(get PORT)."
+    if command -v nginx >/dev/null; then
+      note "It has nginx. Add El Mokh's own site to it with:"
+      note "  sudo ./elmokh nginx"
+    else
+      note "INSTALL.md, \"Servers that already have websites\", says what to add to it."
+    fi
+    note "Your setup code, for the first screen:  $(get SETUP_CODE)"
+  fi
+}
+
+finish() {
+  say "Done. Open this on your phone or computer:"
+  note "https://$(get DOMAIN)/app"
+  note ""
+  note "Setup code (asked once, to create your account):  $(get SETUP_CODE)"
+}
+
+# One new file for nginx. No existing file is touched, and it is removed again if nginx doesn't accept it.
+cmd_nginx() {
+  installed
+  command -v nginx >/dev/null || die "There is no nginx on this server."
+  [ "$(get HTTPS)" = other ] || die "El Mokh already has its own HTTPS here. Nothing to add."
+  local d port file link=
+  d=$(get DOMAIN); port=$(get PORT)
+  nginx -t 2>/dev/null || die "nginx already has a problem of its own, so I didn't touch it." "See it with:  sudo nginx -t"
+  if [ -d /etc/nginx/sites-enabled ]; then file=/etc/nginx/sites-available/elmokh.conf; link=/etc/nginx/sites-enabled/elmokh.conf; else file=/etc/nginx/conf.d/elmokh.conf; fi
+  if [ -e "$file" ]; then note "$file is already there. I left it as it is."; else
+    local names; names=$(nginx -T 2>/dev/null | grep -oE 'server_name\s[^;]+' | tr -s ' \t' '\n' || true)
+    if grep -qxF "$d" <<< "$names"; then die "nginx already has a site for $d, so I didn't add another one."; fi
+    cat > "$file" <<CONF
+# El Mokh. Made by ./elmokh nginx
+server {
+    listen 80;
+    server_name $d;
+    client_max_body_size 8m;
+    location = / { return 302 /app; }
+    location / {
+        proxy_pass http://127.0.0.1:$port;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_read_timeout 180s;
+    }
+}
+CONF
+    [ -z "$link" ] || ln -s "$file" "$link"
+    if ! nginx -t 2>/dev/null; then nginx -t || true; rm -f "$file" ${link:+"$link"}; die "nginx didn't accept the new site, so I took it out again. Your other sites are as they were."; fi
+    systemctl reload nginx 2>/dev/null || nginx -s reload
+  fi
+  say "nginx now knows El Mokh. Last step, the HTTPS certificate:"
+  note "sudo apt install -y certbot python3-certbot-nginx"
+  note "sudo certbot --nginx -d $d"
+  note ""
+  note "Then open  https://$d/app   Setup code:  $(get SETUP_CODE)"
+  note "Without HTTPS you can't sign in: browsers only keep the sign-in on a safe connection."
+}
+
+cmd_status() {
+  installed
+  dc ps --format 'table {{.Service}}\t{{.Status}}'
+  if answers; then note "The app answers."; else note "The app does NOT answer. Look at:  sudo ./elmokh logs"; fi
+  note "Address: https://$(get DOMAIN)/app"
+  note "Last backup: $(ls -1t backups/*.tar.gz 2>/dev/null | head -1 || true)"
+}
+
+cmd_backup() {
+  installed
+  local kind=${1:-manual} name old=$TMP
+  name=elmokh-$kind-$(date +%Y%m%d-%H%M%S)
+  mkdir -p backups && chmod 700 backups
+  TMP=$(mktemp -d)
+  ( umask 077 # && on every line: "set -e" doesn't work before a "||"
+    docker compose exec -T db pg_dump -U elmokh -Fc elmokh </dev/null > "$TMP/data.dump" &&
+    grep -E '^(ENCRYPTION_KEY|VAPID_PUBLIC_KEY|VAPID_PRIVATE_KEY)=' .env > "$TMP/keys.env" &&
+    tar -czf "backups/$name.tar.gz.part" -C "$TMP" data.dump keys.env ) || { rm -f "backups/$name.tar.gz.part"; die "The backup failed. Nothing was changed." "Is El Mokh running?  sudo ./elmokh status"; }
+  mv "backups/$name.tar.gz.part" "backups/$name.tar.gz"
+  rm -rf "$TMP"; TMP=$old
+  find backups -name 'elmokh-nightly-*.tar.gz' -mtime +14 -delete
+  note "Backup saved: $PWD/backups/$name.tar.gz"
+}
+
+cmd_restore() {
+  installed
+  local file=${1:-} k
+  [ -f "$file" ] || die "Say which backup, for example:" "  sudo ./elmokh restore backups/elmokh-nightly-20260101-033000.tar.gz"
+  TMP=$(mktemp -d)
+  tar -xzf "$file" -C "$TMP" data.dump keys.env 2>/dev/null || die "That file isn't an El Mokh backup."
+  say "This replaces everything in El Mokh with what is in $(basename "$file")."
+  ask "Continue?" || die "Nothing was changed."
+  cmd_backup before-restore
+  # Load it beside the real data first, so a broken backup changes nothing.
+  local sql="docker compose exec -T db"
+  $sql dropdb -U elmokh --if-exists elmokh_new </dev/null
+  $sql createdb -U elmokh elmokh_new </dev/null
+  $sql pg_restore -U elmokh --no-owner --exit-on-error -d elmokh_new < "$TMP/data.dump" || { $sql dropdb -U elmokh elmokh_new; die "The backup couldn't be read. Nothing was changed."; }
+  docker compose --progress quiet stop app
+  $sql dropdb -U elmokh --force elmokh </dev/null
+  $sql psql -q -U elmokh -d postgres -c 'alter database elmokh_new rename to elmokh' </dev/null
+  for k in ENCRYPTION_KEY VAPID_PUBLIC_KEY VAPID_PRIVATE_KEY; do put $k "$(sed -n "s/^$k=//p" "$TMP/keys.env")"; done
+  dc --progress quiet up -d
+  wait_app || die "The backup is in, but the app doesn't answer." "Look at:  sudo ./elmokh logs"
+  say "Restored. Sign in with the name and password you had then."
+}
+
+cmd_update() {
+  installed
+  [ -d .git ] || die "This folder didn't come from 'git clone', so it can't update itself."
+  check_room
+  cmd_backup before-update
+  say "Getting the newest version"
+  git -c safe.directory="$PWD" pull --ff-only || die "The new version couldn't be downloaded. Nothing was changed." "If it says you have local changes, undo them with:  sudo git checkout ."
+  exec ./elmokh _apply # the new version of this script does the rest
+}
+
+cmd__apply() {
+  check_room
+  docker tag elmokh-app:current elmokh-app:previous
+  build
+  dc --progress quiet up -d --remove-orphans
+  if wait_app; then docker image prune -f --filter label=app=elmokh >/dev/null; say "Updated."; return; fi
+  docker tag elmokh-app:previous elmokh-app:current
+  dc --progress quiet up -d
+  wait_app || die "The new version doesn't start, and neither does the old one." "Look at:  sudo ./elmokh logs"
+  die "The new version doesn't start here, so the old one is back. Your data is safe." "Please report it, with the end of:  sudo ./elmokh logs"
+}
+
+cmd_password() {
+  installed
+  local name a b
+  name=$(docker compose exec -T app node -e "$(cat install/password.cjs)" x name </dev/null) || exit 1
+  note "Your sign-in name is:  $name"
+  IFS= read -rsp "New password, at least 10 characters (you won't see it): " a </dev/tty; echo
+  [ ${#a} -ge 10 ] || die "Too short. Nothing was changed."
+  IFS= read -rsp "Once more: " b </dev/tty; echo
+  [ "$a" = "$b" ] || die "They don't match. Nothing was changed."
+  printf %s "$a" | docker compose exec -T app node -e "$(cat install/password.cjs)" x set
+  note "Done. Sign in with that name and your new password."
+}
+
+cmd_uninstall() {
+  local all=
+  if [ "${1:-}" = --delete-data ]; then
+    all=1
+    say "This deletes El Mokh AND everything saved in it, on this server. It can't be undone."
+    note "The files in $PWD/backups stay."
+    local w; read -rp "Type DELETE to go on: " w </dev/tty; [ "$w" = DELETE ] || die "Nothing was changed."
+  else
+    ask "Stop and remove El Mokh? Your data stays on the server." || die "Nothing was changed."
+  fi
+  systemctl disable --now elmokh-backup.timer >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/elmokh-backup.service /etc/systemd/system/elmokh-backup.timer; systemctl daemon-reload 2>/dev/null || true
+  # Works even when .env is gone.
+  POSTGRES_PASSWORD=x docker compose --progress quiet --profile https down ${all:+-v}
+  docker image rm elmokh-app:current elmokh-app:previous >/dev/null 2>&1 || true
+  if [ -e /etc/nginx/sites-available/elmokh.conf ] || [ -e /etc/nginx/conf.d/elmokh.conf ]; then
+    rm -f /etc/nginx/sites-enabled/elmokh.conf /etc/nginx/sites-available/elmokh.conf /etc/nginx/conf.d/elmokh.conf
+    if nginx -t 2>/dev/null; then systemctl reload nginx 2>/dev/null || nginx -s reload; fi
+  fi
+  if [ -n "$all" ]; then rm -f .env; say "El Mokh and its data are gone."; note "Last: delete this folder, $PWD (your backups are in it)."
+  else say "El Mokh is stopped and removed. Your data and its keys (.env) are still here."; note "Bring it back:  sudo ./elmokh install"; note "Delete the data too:  sudo ./elmokh uninstall --delete-data"; fi
+}
+
+cmd_search() {
+  installed
+  case ${1:-} in
+    on)  put WEB_SEARCH 1 ;;
+    off) put WEB_SEARCH 0 ;;
+    "")  if [ "$(get WEB_SEARCH)" = 1 ]; then note "Internet search is ON."; else note "Internet search is OFF."; fi
+         note "Change it:  sudo ./elmokh search on   (or off)"; return ;;
+    *)   die "Say on or off:  sudo ./elmokh search on" ;;
+  esac
+  dc --progress quiet up -d
+  wait_app || die "It doesn't answer." "Look at:  sudo ./elmokh logs"
+  if [ "$1" = off ]; then note "Internet search is OFF."; return; fi
+  note "Internet search is ON. It needs an Anthropic key: the claude-sidecar can't search yet."
+  note "Anthropic charges 10 US dollars per 1,000 searches, plus the text he reads."
+}
+
+cmd_logs()    { installed; dc logs --tail 80 "${@:-app}"; }
+cmd_restart() { installed; dc --progress quiet up -d; dc --progress quiet restart; if wait_app; then note "Running."; else die "It doesn't answer." "Look at:  sudo ./elmokh logs"; fi; }
+
+cmd_help() {
+  cat <<'HELP'
+sudo ./elmokh <command>
+
+  install [domain]    set everything up (safe to run again)
+  nginx               add El Mokh to the nginx this server already has
+  status              is it running?
+  logs                what the app said lately  (logs https: the certificate)
+  restart             stop and start it
+  update              backup, get the newest version, build it, go back if it fails
+  backup              save everything in one file, in backups/
+  restore <file>      put a backup back
+  search on|off       may Mokh search the internet? (Anthropic charges for searches)
+  password            forgot your password: set a new one
+  uninstall           remove it, keep your data  (--delete-data: remove both)
+HELP
+}
+
+main() {
+  local c=${1:-help}; shift || true
+  declare -F "cmd_$c" >/dev/null || { cmd_help; exit 1; }
+  [ "$c" = help ] || [ "$(id -u)" = 0 ] || die "Run it with sudo:  sudo ./elmokh $c"
+  "cmd_$c" "$@"
+}
+main "$@"; exit

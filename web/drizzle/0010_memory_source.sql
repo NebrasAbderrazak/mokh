@@ -1,0 +1,1 @@
+ALTER TABLE "memories" ADD COLUMN "source" text DEFAULT 'told' NOT NULL;

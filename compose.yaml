@@ -1,0 +1,74 @@
+# Three small programs. The ./elmokh script runs them for you and writes the .env file they read.
+#   db     Postgres. Not on any network: the app talks to it through a private file, so nothing can reach it from outside.
+#   app    El Mokh, and the clock that sends the reminders. Listens on 127.0.0.1 only.
+#   https  Caddy, which gets and renews the certificate. Off when this server already has a web server.
+name: elmokh
+
+x-common: &common
+  restart: unless-stopped
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+
+services:
+  db:
+    <<: *common
+    image: postgres:17
+    network_mode: none
+    shm_size: 128m
+    environment:
+      POSTGRES_USER: elmokh
+      POSTGRES_DB: elmokh
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./elmokh install}
+    volumes:
+      - db:/var/lib/postgresql/data
+      - socket:/var/run/postgresql
+    healthcheck:
+      # -h: only the real server counts, not the temporary one of the first start
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U elmokh"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  app:
+    <<: *common
+    image: elmokh-app:current
+    build:
+      context: .
+      args: { BUILD_ID: "${BUILD_ID:-dev}" }
+    # The server's own network, so a claude-sidecar on this server can stay private on 127.0.0.1.
+    network_mode: host
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      HOSTNAME: 127.0.0.1
+      PORT: ${PORT:-3210}
+      DATABASE_URL: postgres://elmokh:${POSTGRES_PASSWORD}@/elmokh?host=/var/run/postgresql
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY}
+      VAPID_SUBJECT: https://${DOMAIN}
+      SETUP_CODE: ${SETUP_CODE}
+      SIDECAR_BASIC: ${SIDECAR_BASIC:-1}
+      MOKH_WEB_SEARCH: ${WEB_SEARCH:-0}
+      MOKH_BUILDER: "0"
+    volumes:
+      - socket:/var/run/postgresql
+
+  https:
+    <<: *common
+    image: caddy:2
+    profiles: [https]
+    network_mode: host
+    environment:
+      DOMAIN: ${DOMAIN}
+      PORT: ${PORT:-3210}
+    volumes:
+      - ./install/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+
+volumes:
+  db:
+  socket:
+  caddy:
