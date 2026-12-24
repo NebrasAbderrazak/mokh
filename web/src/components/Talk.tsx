@@ -1,5 +1,9 @@
 "use client";
 import { BASE } from "@/lib/base";
+import type { Card, Point } from "@/lib/cards";
+import { MAX_QUESTION } from "@/lib/limits";
+import { shrink, type Shot } from "@/lib/shrink";
+import { Offers, Points } from "./Offers";
 import { GrowBox, TooLong, tooLong } from "@/components/GrowBox";
 import { brief, LONG_LINE } from "@/lib/limits";
 import { siteOf, unpackLinks, type WebLink } from "@/lib/links";
@@ -10,11 +14,11 @@ import type { Mokh, MokhAction, MokhState } from "mokh/Mokh";
 import { examplesFor, listenTag } from "@/lib/place";
 import { usePlace } from "./PlaceProvider";
 import { fmtDay, fmtTime, amountText } from "@/lib/format";
-import { IBack, IKeyboard, IMic, ISpeaker, IUp } from "./Icons";
+import { IBack, ICamera, IKeyboard, IMic, ISpeaker, IUp } from "./Icons";
 import { MokhView, actionFor } from "./MokhView";
 import { fixHref, savedLine, type FiledItem } from "./summary";
 import { Dots, Reveal } from "./Reveal";
-import { enqueue, list, retryNow, stageText, subscribe } from "@/lib/outbox";
+import { enqueue, list, retryNow, sendPhoto, stageText, subscribe } from "@/lib/outbox";
 import { chime, feel, restAudio, wakeAudio } from "@/lib/feel";
 import { guessSpeak, type Speak, type SpeakLang } from "@/lib/speak";
 import { LISTEN_KEY } from "./VoicePicker";
@@ -24,9 +28,9 @@ export type Said = { id: string; role: "user" | "mokh"; text: string; at: string
 type Used = { id: string; kind: string; title: string; category: string | null; amountMillimes: number | null; occurredAt: string; raw: string; hours: number | null };
 type Fact = { id: string; text: string };
 type Reply =
-  | { type: "answer"; heard?: string; known: boolean; answer: string; speak?: Speak; learned?: Fact[]; reading?: boolean; records: Used[]; memories: { id: string; text: string }[]; totalMillimes: number | null; count: number; changed?: boolean; offer?: "clear_chat" | "build"; feature?: string; links?: WebLink[] }
+  | { type: "answer"; heard?: string; known: boolean; answer: string; speak?: Speak; learned?: Fact[]; reading?: boolean; records: Used[]; memories: { id: string; text: string }[]; totalMillimes: number | null; count: number; changed?: boolean; offer?: "clear_chat" | "build"; feature?: string; links?: WebLink[]; points?: Point[]; cards?: Card[]; unread?: string; document?: boolean }
   | { type: "filed"; heard?: string; filed: { reply: string; speak?: Speak; learned?: Fact[]; items: FiledItem[]; unfiled: boolean } }
-  | { type: "error"; error: string }
+  | { type: "error"; error: string; photo?: boolean }
   | { type: "waiting"; message: string; retryAt: number };
 
 type Rec = { start(): void; stop(): void; abort(): void; lang: string; interimResults: boolean; continuous: boolean; maxAlternatives: number; onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null; onend: (() => void) | null; onerror: ((e: { error: string }) => void) | null };
@@ -54,9 +58,11 @@ function otherGuesses(results: ArrayLike<ArrayLike<{ transcript: string }>>): st
 }
 
 /** Mokh spoke first and nobody has answered yet: that line gets the big card instead of a small bubble. */
+const srcOf = (s: Shot) => `data:${s.media_type};base64,${s.data}`;
 const asReply = (answer: string): Reply => ({ type: "answer", known: true, answer, records: [], memories: [], totalMillimes: null, count: 0 });
 const waitingLine = (h: Said[]) => (h.at(-1)?.role === "mokh" && h.at(-2)?.role !== "user" ? h.at(-1)! : null);
 
+type Landed = Exclude<Reply, { type: "error" } | { type: "waiting" }>;
 const replyText = (r: Reply) => (r.type === "error" ? r.error : r.type === "waiting" ? r.message : r.type === "filed" ? r.filed.reply : r.answer);
 
 export function Talk({ connected, voice, hedi, open, history }: { connected: boolean; voice: boolean; hedi: boolean; open: boolean; history: Said[] }) {
@@ -93,7 +99,11 @@ export function Talk({ connected, voice, hedi, open, history }: { connected: boo
   const [stage, setStage] = useState<{ stage?: string; records?: number }>({});
   const pendingId = useRef<string | null>(null);
   const [, tick] = useState(0);
-  const [asked, setAsked] = useState<{ text: string; voice: boolean } | null>(null);
+  const [asked, setAsked] = useState<{ text: string; voice: boolean; photo?: string } | null>(null);
+  // A photo about to be sent, and the last one sent, kept here only so it can be tried again.
+  const [shot, setShot] = useState<Shot | null>(null);
+  const sentShot = useRef<{ id: string; text: string; shot: Shot; voice: boolean } | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const [reply, setReply] = useState<Reply | null>(() => { const w = waitingLine(history); return w && asReply(w.text); });
   const [text, setText] = useState("");
   const [showAll, setShowAll] = useState(false);
@@ -185,25 +195,7 @@ export function Talk({ connected, voice, hedi, open, history }: { connected: boo
         setMood("idle");
         play("dontKnow");
       } else if (e.type === "done") {
-        pendingId.current = null;
-        const data = e.data as Exclude<Reply, { type: "error" } | { type: "waiting" }>;
-        chime(data.type === "filed" ? "filed" : "tap");
-        setReply(data);
-        if (data.heard && call.current && data.heard.length <= 30 && BYE.test(data.heard)) call.current.bye = true;
-        if (data.heard) setAsked({ text: data.heard, voice: true }); // what Mokh understood, not what the phone wrote
-        setBusy(false);
-        setMood("idle");
-        if (data.type === "filed") {
-          play(data.filed.unfiled ? "dontKnow" : actionFor(data.filed.items[0]?.kind));
-          now.current.say(data.filed.reply, data.filed.speak, (p) => now.current.nextTurn(p));
-          router.refresh();
-        } else {
-          play(data.known ? (data.records.length || data.memories.length ? "nod" : "hello") : "dontKnow");
-          now.current.say(data.answer, data.speak, (p) => now.current.nextTurn(p));
-          if (data.changed) router.refresh();
-        }
-        setTimeout(toBottom, 50);
-        setTimeout(toBottom, 1500); // again once the answer has finished appearing
+        now.current.landed(e.data as Landed);
       }
     });
     return () => {
@@ -211,6 +203,30 @@ export function Talk({ connected, voice, hedi, open, history }: { connected: boo
       off();
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Mokh's answer to the line, or the photo, that was being handled. */
+  function landed(data: Landed) {
+    pendingId.current = null;
+    chime(data.type === "filed" ? "filed" : "tap");
+    setReply(data);
+    if (data.heard && call.current && data.heard.length <= 30 && BYE.test(data.heard)) call.current.bye = true;
+    if (data.heard) setAsked({ text: data.heard, voice: true }); // what Mokh understood, not what the phone wrote
+    setBusy(false);
+    setMood("idle");
+    if (data.type === "filed") {
+      play(data.filed.unfiled ? "dontKnow" : actionFor(data.filed.items[0]?.kind));
+      now.current.say(data.filed.reply, data.filed.speak, (p) => now.current.nextTurn(p));
+      router.refresh();
+    } else {
+      play(data.known ? (data.records.length || data.memories.length ? "nod" : "hello") : "dontKnow");
+      now.current.say(data.answer, data.speak, (p) => now.current.nextTurn(p));
+      if (data.changed) router.refresh();
+    }
+    // A long card is read from its first line; a short answer is brought up whole.
+    const show = data.type === "answer" && data.points?.length ? () => document.querySelector("[data-reply]")?.scrollIntoView({ block: "start", behavior: "smooth" }) : toBottom;
+    setTimeout(show, 50);
+    setTimeout(show, 1500); // again once the answer has finished appearing
+  }
 
   /**
    * Reads an answer aloud in the answer's own language, whatever language Mokh is listening for.
@@ -232,16 +248,16 @@ export function Talk({ connected, voice, hedi, open, history }: { connected: boo
 
   function ask(line: string, voice: boolean, alts: string[] = []) {
     const q = line.trim();
-    if (!q || busy) return;
+    if ((!q && !shot) || busy) return;
     began.current = true;
     unheard.current = null;
     setNotice("");
     if (!voice) { native.current?.discard(); said.current++; hush(); } // typed in the middle of a call: this is the turn
     if (reply && reply.type !== "waiting" && (asked || reply.type === "answer")) {
       const at = new Date().toISOString();
-      setPast((p) => [...p, ...(asked ? [{ id: `u${p.length}`, role: "user" as const, text: asked.text, at }] : []), { id: `m${p.length}`, role: "mokh", text: replyText(reply), at }]);
+      setPast((p) => [...p, ...(asked ? [{ id: `u${p.length}`, role: "user" as const, text: asked.photo ? `📷 ${asked.text || "Photo"}` : asked.text, at }] : []), { id: `m${p.length}`, role: "mokh", text: replyText(reply), at }]);
     }
-    setAsked({ text: q, voice });
+    setAsked({ text: q, voice, photo: shot ? srcOf(shot) : undefined });
     setReply(null);
     setShowAll(false);
     setStage({});
@@ -250,8 +266,51 @@ export function Talk({ connected, voice, hedi, open, history }: { connected: boo
     wakeAudio();
     if (hedi) unlockVoice();
     feel("sent");
-    pendingId.current = enqueue("chat", q, voice ? { alts } : undefined);
+    if (shot) {
+      sentShot.current = { id: crypto.randomUUID(), text: q.slice(0, MAX_QUESTION), shot, voice };
+      setShot(null);
+      void lookNow();
+    } else pendingId.current = enqueue("chat", q, voice ? { alts } : undefined);
     setTimeout(() => bottom.current?.scrollIntoView({ block: "end", behavior: "smooth" }), 50);
+  }
+
+  /** Sends the photo. If it fails he says so, and the same photo can go again with one tap. */
+  async function lookNow() {
+    const s = sentShot.current;
+    if (!s) return;
+    pendingId.current = s.id;
+    setReply(null);
+    setStage({ stage: "photo" });
+    setBusy(true);
+    setMood("thinking");
+    mokh.current?.lookAt(0.55, 1); // up at the photo
+    const r = await sendPhoto(s.id, s.text, s.shot, (st) => { if (pendingId.current !== s.id) return; setStage(st); if (st.stage === "photo_thinking") mokh.current?.lookAt(0, 0); });
+    mokh.current?.lookAt(0, 0);
+    if (pendingId.current !== s.id) return;
+    if (r.ok) {
+      sentShot.current = null;
+      return now.current.landed(r.data as Landed);
+    }
+    pendingId.current = null;
+    chime("error");
+    setReply({ type: "error", error: r.message, photo: r.retry });
+    setBusy(false);
+    now.current.endCall("error");
+    setMood("idle");
+    play("dontKnow");
+  }
+  async function pickPhoto(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      setShot(await shrink(file, 2000)); // small print has to stay readable
+      setNotice("");
+      setTyping(true);
+      play("nod");
+    } catch {
+      setNotice("I couldn't open that image. Try another photo.");
+    }
   }
 
   // Deletes the Talk conversation only (records stay), after the user confirms.
@@ -474,8 +533,8 @@ export function Talk({ connected, voice, hedi, open, history }: { connected: boo
     speak(words, { start: () => { if (cueVolume === 1) setMood("talking"); }, end: listen }, cueVolume);
     setTimeout(listen, 3000); // the voice queue can get stuck and never say it ended
   }
-  const now = useRef({ ask, say, nextTurn, listenOnce, endCall });
-  now.current = { ask, say, nextTurn, listenOnce, endCall };
+  const now = useRef({ ask, say, nextTurn, listenOnce, endCall, landed });
+  now.current = { ask, say, nextTurn, listenOnce, endCall, landed };
   // Leaving the app or the screen hangs up.
   useEffect(() => {
     const away = () => { if (document.hidden) now.current.endCall("away"); };
@@ -561,7 +620,7 @@ export function Talk({ connected, voice, hedi, open, history }: { connected: boo
   }
 
   const inCall = listening ? "listening, just talk" : mood === "talking" ? "talking, tap the mic to cut in" : "in a call";
-  const status = hint ? hint : listening && !live ? "listening…" : busy ? <>{stageText(stage.stage, stage.records).toLowerCase()}<Dots /></> : reply?.type === "waiting" ? "waiting to reach the AI" : live ? inCall : "answering from your data";
+  const status = hint ? hint : listening && !live ? "listening…" : busy ? <>{stageText(stage.stage, stage.records).split(". ").at(-1)!.toLowerCase()}<Dots /></> : reply?.type === "waiting" ? "waiting to reach the AI" : live ? inCall : "answering from your data";
 
   return (
     <main
@@ -630,8 +689,9 @@ export function Talk({ connected, voice, hedi, open, history }: { connected: boo
 
         {asked && (
           <div style={{ margin: "10px 4px 0 60px", background: "#262626", borderRadius: "20px 20px 6px 20px", padding: "12px 16px", fontSize: 15, lineHeight: 1.35, overflowWrap: "anywhere" }}>
+            {asked.photo && <img src={asked.photo} alt="The photo you sent" onLoad={toBottom} style={{ display: "block", maxWidth: "100%", maxHeight: 210, borderRadius: 14, marginBottom: asked.text ? 9 : 2 }} />}
             <Folded text={asked.text} />
-            <div style={{ fontSize: 11, color: "var(--mute)", marginTop: 4 }}>You · {asked.voice ? "voice" : "typed"}</div>
+            <div style={{ fontSize: 11, color: "var(--mute)", marginTop: 4 }}>You · {asked.photo ? "photo, not kept" : asked.voice ? "voice" : "typed"}</div>
           </div>
         )}
 
@@ -653,22 +713,34 @@ export function Talk({ connected, voice, hedi, open, history }: { connected: boo
         )}
 
         {notice && <p className="empty" role="status" style={{ margin: "0 0 10px" }}>{notice}</p>}
-        {reply && <ReplyCard reply={reply} showAll={showAll} onShowAll={() => setShowAll(true)} onClear={clearChat} />}
+        {reply && <ReplyCard reply={reply} showAll={showAll} onShowAll={() => setShowAll(true)} onClear={clearChat} onAgain={() => void lookNow()} onSaved={(k) => { play(actionFor(k)); router.refresh(); }} />}
         <div ref={bottom} style={{ scrollMarginBottom: barH + 12 }} />
       </div>
 
       <div ref={bar} className="talkbar" style={{ position: "fixed", left: 0, right: 0, bottom: 0, padding: "12px 16px calc(18px + var(--sab, env(safe-area-inset-bottom)))", background: "linear-gradient(rgba(17,17,17,0), #111 30%)" }}>
         <div style={{ maxWidth: 696, margin: "0 auto", display: "flex", flexDirection: "column", gap: 12 }}>
+          {shot && (
+            <div style={{ display: "flex", alignItems: "center", gap: 12, background: "#1f1f1f", borderRadius: 18, padding: 8 }}>
+              <img src={srcOf(shot)} alt="Photo to send" style={{ width: 56, height: 56, objectFit: "cover", borderRadius: 12, flex: "none" }} />
+              <div style={{ fontSize: 13, lineHeight: 1.35, color: "var(--mute)", flex: 1 }}>Ask about it, or just send it.</div>
+              <button type="button" className="round" aria-label="Remove the photo" onClick={() => setShot(null)}>✕</button>
+            </div>
+          )}
+          <input ref={fileRef} type="file" accept="image/*" hidden onChange={pickPhoto} />
           {typing && <TooLong text={text} />}
           {typing && (
             <form onSubmit={(e) => { e.preventDefault(); if (busy || tooLong(text)) return; const t = text; setText(""); void ask(t, false); }} className="capture" style={{ background: "#1f1f1f" }}>
               <label htmlFor="ask" className="sr">Ask Mokh</label>
-              <GrowBox id="ask" value={text} onChange={setText} placeholder="Ask or tell Mokh…" />
-              <button className="send" aria-label="Send" disabled={busy || !text.trim() || tooLong(text)}><IUp /></button>
+              <GrowBox id="ask" value={text} onChange={setText} placeholder={shot ? "What do you want to know?" : "Ask or tell Mokh…"} />
+              <button className="send" aria-label="Send" disabled={busy || (!text.trim() && !shot) || tooLong(text)}><IUp /></button>
             </form>
           )}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <button className="pill" style={{ height: 48, borderRadius: 24, minWidth: 74, justifyContent: "center", ...(live ? { background: "#ff6b57", color: "#111" } : {}) }} onClick={() => { said.current++; endCall("button"); hush(); if (recorder.current) { recorder.current.mr.onstop = null; dropRecorder(); setListening(false); } setMood("idle"); }}>{live ? "End" : "Stop"}</button>
+            {live || listening || mood === "talking" ? (
+              <button className="pill" style={{ height: 48, borderRadius: 24, minWidth: 74, justifyContent: "center", ...(live ? { background: "#ff6b57", color: "#111" } : {}) }} onClick={() => { said.current++; endCall("button"); hush(); if (recorder.current) { recorder.current.mr.onstop = null; dropRecorder(); setListening(false); } setMood("idle"); }}>{live ? "End" : "Stop"}</button>
+            ) : (
+              <button type="button" className="pill" style={{ height: 48, borderRadius: 24, minWidth: 74, justifyContent: "center" }} disabled={busy || !connected} onClick={() => fileRef.current?.click()} aria-label="Show Mokh a photo"><ICamera size={20} />Photo</button>
+            )}
             {canListen ? (
               <button
                 ref={holdOnly}
@@ -756,7 +828,7 @@ function BuildOffer({ feature }: { feature: string }) {
   );
 }
 
-function ReplyCard({ reply, showAll, onShowAll, onClear }: { reply: Reply; showAll: boolean; onShowAll: () => void; onClear: () => void }) {
+function ReplyCard({ reply, showAll, onShowAll, onClear, onAgain, onSaved }: { reply: Reply; showAll: boolean; onShowAll: () => void; onClear: () => void; onAgain: () => void; onSaved: (kind: Card["kind"]) => void }) {
   const p = usePlace();
   if (reply.type === "waiting") {
     const secs = Math.max(0, Math.ceil((reply.retryAt - Date.now()) / 1000));
@@ -772,7 +844,9 @@ function ReplyCard({ reply, showAll, onShowAll, onClear }: { reply: Reply; showA
     return (
       <section className="sheet" role="status" style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
         <div style={{ fontWeight: 600 }}>{reply.error}</div>
-        <div className="note">Your message is kept on this phone. <Link href="/settings" style={{ color: "var(--lime)" }}>Settings ›</Link></div>
+        {reply.photo !== undefined ? (
+          reply.photo && <button type="button" className="pill sm" style={{ alignSelf: "flex-start" }} onClick={onAgain}>Try again</button>
+        ) : <div className="note">Your message is kept on this phone. <Link href="/settings" style={{ color: "var(--lime)" }}>Settings ›</Link></div>}
       </section>
     );
   }
@@ -789,8 +863,12 @@ function ReplyCard({ reply, showAll, onShowAll, onClear }: { reply: Reply; showA
   }
   const list = showAll ? reply.records : reply.records.slice(0, 3);
   return (
-    <section className="paper" style={{ padding: "18px 18px 16px", marginTop: 8, display: "flex", flexDirection: "column", gap: 10 }} aria-live="polite">
+    <section className="paper" data-reply style={{ scrollMarginTop: 76, padding: "18px 18px 16px", marginTop: 8, display: "flex", flexDirection: "column", gap: 10 }} aria-live="polite">
       <Words text={reply.answer} />
+      {!!reply.points?.length && <Points points={reply.points} />}
+      {reply.unread && <div style={{ fontSize: 13, lineHeight: 1.4, color: "var(--paper-mute)" }}>Couldn&apos;t read: {reply.unread}</div>}
+      {!!reply.cards?.length && <Offers cards={reply.cards} onSaved={onSaved} />}
+      {reply.document && !!reply.points?.length && <div style={{ fontSize: 12, color: "var(--paper-mute)" }}>Mokh reads, he isn&apos;t a lawyer. The photo isn&apos;t kept.</div>}
       {!!reply.links?.length && (
         <>
           <div style={{ fontSize: 12, color: "var(--paper-mute)" }}>From the internet</div>
@@ -798,7 +876,7 @@ function ReplyCard({ reply, showAll, onShowAll, onClear }: { reply: Reply; showA
             {reply.links.map((l) => (
               <a key={l.url} href={l.url} target="_blank" rel="noopener noreferrer" className="row" style={{ minHeight: 0, padding: "10px 12px", borderRadius: 14, fontSize: 13, textDecoration: "none" }}>
                 <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{l.title || l.url}</span>
-                <span style={{ color: "var(--paper-mute)", flexShrink: 0, maxWidth: "45%", overflow: "hidden", textOverflow: "ellipsis" }}>{siteOf(l.url)} ↗</span>
+                <span style={{ color: "var(--paper-mute)", flexShrink: 0, maxWidth: "55%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{siteOf(l.url)} ↗</span>
               </a>
             ))}
           </div>

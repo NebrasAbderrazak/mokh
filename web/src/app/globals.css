@@ -182,3 +182,9 @@ input.switch:focus-visible { outline: 2px solid var(--lime); outline-offset: 2px
 .chip.pick input { position: absolute; opacity: 0; width: 1px; height: 1px; }
 .chip.pick:has(input:checked) { background: var(--lime); color: var(--paper-ink); }
 .chip.pick:has(input:focus-visible) { outline: 2px solid var(--lime); outline-offset: 2px; }
+
+/* What matters on a photo, in Talk */
+.point { animation: card-in .35s cubic-bezier(.2,.7,.3,1) both; }
+.point + .point { border-top: 1px solid #ececec; padding-top: 14px; }
+.point blockquote { margin: 7px 0 0; padding: 2px 0 2px 11px; border-left: 3px solid var(--lime); font-size: 13px; line-height: 1.45; color: var(--paper-mute); overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) { .point { animation: none; } }

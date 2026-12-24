@@ -14,24 +14,13 @@ import { ICamera, IUp } from "./Icons";
 import { Dots } from "./Reveal";
 import { enqueue, list, retryNow, stageText, subscribe } from "@/lib/outbox";
 import { chime, feel, wakeAudio } from "@/lib/feel";
+import { shrink } from "@/lib/shrink";
 import { MokhView, actionFor } from "./MokhView";
 import { fixHref, headline, type FiledItem } from "./summary";
 
 type Last = { id: string; text: string; reply: string; createdAt: string; items: FiledItem[] } | null;
 type Pending = { id: string; text: string; stage?: string; records?: number; waiting?: { message: string; retryAt: number }; blocked?: string; photo?: boolean; failed?: string };
 
-/** A phone photo, made small enough to send: longest side 1600 px, JPEG. */
-async function shrink(file: File): Promise<{ media_type: "image/jpeg"; data: string }> {
-  const bmp = await createImageBitmap(file);
-  const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
-  const c = document.createElement("canvas");
-  c.width = Math.round(bmp.width * k);
-  c.height = Math.round(bmp.height * k);
-  c.getContext("2d")!.drawImage(bmp, 0, 0, c.width, c.height);
-  bmp.close();
-  const url = c.toDataURL("image/jpeg", 0.82);
-  return { media_type: "image/jpeg", data: url.slice(url.indexOf(",") + 1) };
-}
 type Captured = { captureId: string; reply: string; items: FiledItem[]; unfiled: boolean };
 
 export function HomeHero({ last, connected, open }: { last: Last; connected: boolean; open: boolean }) {

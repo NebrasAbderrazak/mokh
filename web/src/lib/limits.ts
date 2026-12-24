@@ -4,3 +4,5 @@ export const MAX_LINE = 20_000;
 export const LONG_LINE = 600;
 /** The start of a text, for lists and cards. */
 export const brief = (t: string, n = 140) => (t.length > n ? `${t.slice(0, n).trimEnd()}…` : t);
+/** The question sent along with a photo. */
+export const MAX_QUESTION = 2000;

@@ -25,6 +25,9 @@ export class AiNotConfigured extends Error {
   }
 }
 export class AiFailed extends Error {}
+/** Trying again won't help, and the message is for the person: shown as it is. */
+export class AiCant extends AiFailed {}
+const noPhotos = (why: string) => { trouble(why); return new AiCant(isOpen() ? "Mokh can't look at photos right now." : why); };
 /** Something the owner can fix. When the app is open to everyone, people see a plain line and the reason goes to the log. */
 function trouble(why: string): AiFailed {
   if (!isOpen()) return new AiFailed(why);
@@ -109,6 +112,8 @@ export class NoWeb extends Error {}
 export class WebFailed extends Error {}
 /** SIDECAR_BASIC=1: a sidecar that only takes text. It would ignore a photo or a search and the AI would answer from nothing. */
 const basicSidecar = () => process.env.SIDECAR_BASIC === "1";
+/** Can the AI behind this copy look at a photo? */
+export const canSee = (cfg: AiConfig) => !(cfg.provider === "sidecar" && basicSidecar());
 /** MOKH_WEB_SEARCH: 0 = nobody searches. With an Anthropic key it has to be 1, because Anthropic charges for every search. */
 export const canWeb = (cfg: AiConfig) => {
   const set = process.env.MOKH_WEB_SEARCH;
@@ -143,7 +148,7 @@ async function call<T>(cfg: AiConfig, a: Ask<T>, pages?: { title: string; url: s
     return a.mock();
   }
   if (cfg.provider === "sidecar") {
-    if (a.images?.length && basicSidecar()) throw trouble("Your sidecar can't read photos. Use an Anthropic API key in Settings for that.");
+    if (a.images?.length && basicSidecar()) throw noPhotos("Your sidecar can't read photos. Use an Anthropic API key in Settings for that.");
     const res = await fetch(`${cfg.url}/v1/ask`, {
       method: "POST",
       headers: { Authorization: `Bearer ${cfg.key}`, "Content-Type": "application/json" },
@@ -157,7 +162,7 @@ async function call<T>(cfg: AiConfig, a: Ask<T>, pages?: { title: string; url: s
       const why = ((await res.json().catch(() => null)) as { error?: string } | null)?.error ?? "";
       throw /daily limit/i.test(why) ? new AiLimit(cfg.tz) : trouble("The sidecar is busy. Try again in a minute.");
     }
-    if (res.status === 400 && a.images?.length) throw trouble("The sidecar can't read photos yet. Update it, or use an Anthropic key.");
+    if (res.status === 400 && a.images?.length) throw noPhotos("The sidecar can't read photos yet. Update it, or use an Anthropic key.");
     const body = (await res.json().catch(() => null)) as { ok?: boolean; data?: unknown; text?: string; error?: string; web?: { title: string; url: string }[] } | null;
     if (!res.ok || !body?.ok) throw trouble(`The sidecar answered with an error (${res.status}).`);
     pages?.push(...(Array.isArray(body.web) ? body.web : []));

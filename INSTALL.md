@@ -21,12 +21,17 @@ What works with which:
 | Saving, reminders, questions about your data | yes | yes |
 | Talking to Mokh by voice | yes | yes |
 | The weekly report, Sunday at 20:00 | yes | yes |
-| Reading a photo of a receipt | yes | not yet |
+| Reading a photo: a receipt, a contract, a letter, a label | yes | not yet |
+| Asking about a plan ("Can I go away from 12 to 15 February?") | yes | yes |
+| ...and looking up an outside rule for it | yes, if search is on | not yet |
 | Searching the internet from the chat | yes, if you turn it on (costs extra) | not yet |
 | Mokh building a new feature for you | no | no |
 
 - **Voice** needs no extra key: your phone or browser listens and speaks. If yours can't listen (Firefox, for example), add a Groq key in Settings, under **Listening**. For answers in Tunisian Darija with a Tunisian voice, add a Microsoft Azure Speech key under **Tunisian voice**.
 - **Internet search** is off until you say yes. Anthropic charges **$10 per 1,000 searches** ([their price page](https://platform.claude.com/docs/en/about-claude/pricing)), so 1 cent each, plus the normal price of the text Mokh reads from the pages. One question takes 1 to 6 searches. A search that fails is not charged. Mokh shows the pages he used under his answer.
+- **Photos** are read once and not kept. He reads what is printed, he isn't a lawyer or a doctor: check anything important on the paper itself.
+- **Plans**: Mokh checks what you told him, such as dates and reminders. With search off, he can't look up rules, so he should tell you what to check yourself.
+- **How far this was tested**: photos, plans and search were tried with a real AI through the author's own claude-sidecar. The Anthropic key path was only tested against a stand-in for Anthropic, not yet with a real key.
 - **Building new features** is not part of this version. If you have seen Mokh do it in a video, that was the author's own server, which has a separate, locked-down builder.
 
 ## 1. Point your domain at the server

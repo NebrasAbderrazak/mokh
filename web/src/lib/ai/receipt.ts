@@ -7,7 +7,7 @@ import { homeLanguage, tunisian } from "./words";
 import { localText } from "../time";
 
 const todayLocal = (p: Place) => localText(new Date(), p).slice(0, 10); // YYYY-MM-DD
-import { aiConfig, askJson, AiFailed, AiNotConfigured, type AiImage } from "./provider";
+import { aiConfig, askJson, AiCant, AiNotConfigured, type AiImage } from "./provider";
 import { fileCapture, type CaptureItem, type Filed } from "./capture";
 
 /**
@@ -65,8 +65,8 @@ export async function readReceipt(userId: string, image: AiImage): Promise<Filed
     effort: "low",
     mock: () => ({ is_receipt: true, shop: "Epicerie (mock)", date: null, total: 26.25, category: "Groceries", items: [{ name: "Lait", amount: 3.1 }], reply: `Saved your receipt: 26.25 ${p.currency}.` }),
   });
-  if (!r.is_receipt) throw new AiFailed("That doesn't look like a receipt. Try a photo of the whole ticket.");
-  if (r.total == null || r.total <= 0) throw new AiFailed("I couldn't read the total. Try a sharper photo, flat and in good light.");
+  if (!r.is_receipt) throw new AiCant("That doesn't look like a receipt. Try a photo of the whole ticket. For any other photo, use the camera in Talk.");
+  if (r.total == null || r.total <= 0) throw new AiCant("I couldn't read the total. Try a sharper photo, flat and in good light.");
 
   const lines = r.items.map((i) => `${i.name}${i.amount != null ? ` ${i.amount.toFixed(decimalsOf(p.currency))}` : ""}`).join("\n");
   const title = (r.shop?.trim() || "Receipt").slice(0, 80);

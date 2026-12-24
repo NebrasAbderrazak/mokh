@@ -1,15 +1,18 @@
 import "server-only";
-import { and, count, desc, eq, gte, ilike, inArray, isNull, lt, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, gte, ilike, inArray, isNull, lt, notInArray, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { db, schema } from "@/db";
 import { decrypt, encrypt } from "../crypto";
 import { EXPENSE_CATEGORIES, INCOME_CATEGORIES } from "../format";
-import { fromLocal, localText, monthRange } from "../time";
+import { advance, fromLocal, localText, monthRange } from "../time";
 import { languageName, countryName, type Place } from "../place";
 import { placeOf } from "../where";
 import { canBuild, isOpen } from "../open";
 import { accountWords, fixed, homeLanguage, Lang, langJson, nowLine, pick, tunisian } from "./words";
-import { aiConfig, askJson, askWeb, canWeb, AiNotConfigured, NoWeb, WebFailed, type AiConfig } from "./provider";
+import { aiConfig, askJson, askWeb, canSee, canWeb, AiNotConfigured, NoWeb, WebFailed, type AiConfig } from "./provider";
+import type { Card, Point } from "../cards";
+import { datesAround, onlyQuestion, safeToSearch, type Span } from "./planned";
+import { datesIn, strayDates } from "./printed";
 import { packLinks, unpackLinks, type WebLink } from "../links";
 import { captureLine, cut, fileCapture, Item, itemJson, FILING, type Filed, type Learned, SPOKEN } from "./capture";
 import { latinDarija, speakFor, type Speak } from "../speak";
@@ -36,11 +39,11 @@ const nullable = (t: object) => ({ anyOf: [t, { type: "null" }] });
 const QKINDS = ["expense", "income", "debt", "sleep", "note", "reminder"] as const;
 
 /** What this copy of the app can do besides talking and saving. */
-type Can = { web: boolean; build: boolean };
+type Can = { web: boolean; build: boolean; see: boolean };
 const planJson = (p: Place, can: Can) => ({
   type: "object",
   additionalProperties: false,
-  required: ["heard", "intent", "queries", "trackers", "use_memories", "undo_count", "feature", "build_now", "search", "lang", "reply", "spoken", "items", "learned", "forget_ids", "settled_ids", "keep_all", "edits", "balances", "delete_ids", ...(p.accounts.includes("usdt") ? ["usdt"] : [])],
+  required: ["heard", "intent", "queries", "trackers", "use_memories", "planned", "undo_count", "feature", "build_now", "search", "lang", "reply", "spoken", "items", "learned", "forget_ids", "settled_ids", "keep_all", "edits", "balances", "delete_ids", ...(p.accounts.includes("usdt") ? ["usdt"] : [])],
   properties: {
     heard: nullable({ type: "string", description: "Voice messages only: what they most likely really said, following 'Voice messages'. null for typed messages." }),
     intent: {
@@ -111,6 +114,18 @@ const planJson = (p: Place, can: Can) => ({
       },
     },
     use_memories: { type: "boolean", description: "True if the answer may be in remembered facts (sizes, birthdays, where things are)." },
+    planned: nullable({
+      type: "object",
+      additionalProperties: false,
+      required: ["from", "to", "in_the_way", "look_up"],
+      description: "question only, when it is about something they want to do, buy or decide. null otherwise.",
+      properties: {
+        from: nullable({ type: "string", description: "First day of it, 'YYYY-MM-DD'. null when no day is said." }),
+        to: nullable({ type: "string", description: "Last day of it, 'YYYY-MM-DD'." }),
+        in_the_way: nullable({ type: "string", description: "What you know about them that could get in the way, in a few words. It stays private." }),
+        look_up: nullable({ type: "string", description: "The one outside rule that says whether in_the_way really stops them, as one short general search question, the way a stranger would ask it: nothing from in_the_way in it, no 'my' or 'your'. One question about that rule only (not a list, not costs unless they asked about costs). null when no outside rule decides it, or when something needed for it has run out or is taken before it ends, whatever any rule says. Something that is still good when it ends, but not for long after, is not settled: always look up how long it has to be good for. It goes out to the internet: no names, no amounts of theirs, no numbers or dates from their facts. The country they live in is not their nationality: leave both out unless they said it matters." }),
+      },
+    }),
   },
 });
 const Plan = z.object({
@@ -146,22 +161,28 @@ const Plan = z.object({
     .max(4),
   trackers: z.array(z.object({ module_id: z.string().max(40), from_local: z.string().nullable(), to_local: z.string().nullable() })).max(4).default([]),
   use_memories: z.boolean(),
+  planned: z.object({ from: z.string().nullable(), to: z.string().nullable(), in_the_way: cut(300).nullable().default(null), look_up: cut(300).nullable() }).nullable().default(null),
 });
 
-const answerJson = (p: Place) => ({
+const answerJson = (p: Place, planned: boolean) => ({
   type: "object",
   additionalProperties: false,
-  required: ["known", "lang", "answer", "spoken", "record_ids", "memory_ids"],
+  required: ["known", "lang", ...(planned ? ["decides", "verdict"] : []), "answer", "spoken", "record_ids", "memory_ids", "used_looked_up"],
   properties: {
     known: { type: "boolean", description: "False when the data does not contain the answer." },
+    ...(planned && {
+      decides: { type: "string", description: "Not shown to them. Work it out before you answer: the one thing that decides it, what is needed, what they have, and whether that is enough. One or two sentences." },
+      verdict: { type: "string", enum: ["yes", "not_yet", "no", "depends"], description: "yes = nothing has to change first. not_yet = something must be fixed before. The first words of answer say this and nothing softer." },
+    }),
     answer: { type: "string", description: "Short spoken-style answer in the user's language. Use only numbers present in the data." },
     lang: langJson(p, "The language of your answer."),
     spoken: SPOKEN,
     record_ids: { type: "array", items: { type: "string" }, description: "Ids of the records the answer is based on." },
     memory_ids: { type: "array", items: { type: "string" } },
+    used_looked_up: { type: "boolean", description: "True when the answer says something that comes from looked_up." },
   },
 });
-const Answer = z.object({ known: z.boolean(), answer: z.string().max(1200), lang: Lang.optional(), spoken: z.string().max(2400).default(""), record_ids: z.array(z.string()), memory_ids: z.array(z.string()) });
+const Answer = z.object({ known: z.boolean(), answer: z.string().max(1200), lang: Lang.optional(), spoken: z.string().max(2400).default(""), record_ids: z.array(z.string()), memory_ids: z.array(z.string()), used_looked_up: z.boolean().default(false) });
 
 function GUIDE(p: Place, can: Can): string {
   const t = pick(p);
@@ -170,6 +191,7 @@ function GUIDE(p: Place, can: Can): string {
 - To add things, they just say or type one line, on Home or here: ${t(`"kahwa 2.5" (expense), "khlast 1200" (income), "nsal Ahmed 50" (Ahmed owes them), "Sami ysalni 20" (they owe Sami), "r9adt 6 sway3" (sleep), "fakarni ghodwa 9 nkhallas internet" (reminder with a phone notification), "l passport fil tiroir" (a fact to remember), "netflix 30 kol chhar" (subscription), "track my water, 8 glasses a day" (a new tracker), then "chrebt 2 kwes" to log it.`, `"coffee 2.5" (expense), "got paid 1200" (income), "Ahmed owes me 50", "I owe Sami 20", "slept 6h", "remind me tomorrow at 9 to pay the internet" (with a phone notification), "the passport is in the drawer" (a fact to remember), "netflix 12 every month" (subscription), "track my water, 8 glasses a day" (a new tracker), then "drank 2 glasses" to log it. Give examples in their language.`)}
 - Tabs: Home, Money (spending by category, subscriptions, debts), Talk (you), Habits (trackers, streaks, and the weekly report every Sunday 20:00), Reminders.
 - They can ask you about their data: ${t(`"9adeh srafet 3al kahwa had chhar?", "chkoun nsalou flous?", "kifech r9adt had jem3a?"`, `"how much did I spend on coffee this month?", "who owes me money?", "how did I sleep this week?"`)}.
+${can.see ? `- Photos: the camera button at the bottom of Talk. They can show you anything (a contract, a letter, a form, a label, what's in the fridge), with or without a question. You say what it is and what matters, and offer things to save with a tap. A receipt becomes an expense, from Home too. The photo isn't kept: only what you said about it. You can't see a photo they sent earlier: to look again, they send it again.` : "- You can't look at photos: the AI service on this copy only reads text."}
 - You learn about them as you talk. They can see and delete everything you know in Memory (the brain button on Home), or tell you to forget something.
 - To fix a wrong entry: they tell you (${t(`"kenet 12 mouch 15"`, `"it was 12, not 15"`)}) and you correct it, or ask you to delete it (${t(`"fasa5 el taxi mta3 lyoum"`, `"delete today's taxi"`)}), or tap it to edit or delete it themselves. They can also tell you what they have in ${accountWords(p, "and")}, and you fill in the total balance in Money. The card on Home says "✓ Saved" and has Edit (change it) and Delete (remove everything saved from that line). You can undo what they just added if they ask (${t(`"fasa5 e5er 7aja"`, `"undo that"`)}).
 - You cannot delete all their data yourself: they do it in Settings, "Your data", where they can also take a copy of everything. This conversation is saved so they can scroll back; "Clear chat" at the top of Talk wipes it.
@@ -238,6 +260,7 @@ Decide what the message is:
 - capture: they tell you something to keep (money spent or received, a debt, sleep, a reminder, a fact, a subscription, a tracker value, or "start tracking X").
   Any request to be reminded or woken up at a time is a capture${t(`: "fakarni" = remind me, "fay9ni" / "9ayemni" = wake me up, "nabbahni" = alert me, "ba3d 5 min" / "b3d 5 d9aye9" = in 5 minutes.`, `.`)}
 - question: they ask about their own records. Say which records to look up, and which trackers. ${t(`"had chhar" / "ce mois" = this calendar month, "had jem3a", "el jem3a hedhi" and "الجمعة هاذي" = this week (weeks start Monday), not Friday: Friday is "nhar el jem3a". "kahwa" is the Café category.`, `"this month" = this calendar month, weeks start Monday. Coffee is the Café category.`)} Money is ${p.currency}.
+- question too: can I, should I, is it a good idea: anything they plan or are deciding. Fill planned, and look up the records that could matter for it.
 - undo: they want to delete or cancel what they just added ("delete that", ${t(`"fasa5ha", "na77i e5er 7aja", `, ``)}"delete everything I just added"). Set undo_count.
 - clear_chat: they want this conversation / chat history deleted ("delete all chat"${t(`, "fasa5 el chat", "efface la conversation"`, ``)}). Their records are not touched.
 - talk: everything else: hello, how are you, how to use the app, what you can do, why something happened, a request you can't do ("delete all my data"). Write the answer in reply. Use the overview of their data: never say their data is empty when the overview shows entries. If they ask for something you can't do, say so plainly and say what they can do instead.
@@ -267,6 +290,19 @@ When intent is capture, fill items right away, following these filing rules:
 ${FILING(p)}`;
 }
 
+/** Added when they ask about something they plan. */
+const PLANNED = (p: Place, rule: boolean) => `
+
+They are asking about something they plan or are deciding. Think like a friend who knows them well:
+- Go through everything you know (about_user, planned.dated_facts, planned.during, debts, balances, habits) for what could stop it, spoil it or change it, even if they didn't mention it. Then say only what decides it: usually one thing. Leave out what is fine, a reminder they can still do on the day, and every other condition or tip in looked_up: only the one rule that decides.
+- Don't tell them their own plan back (its days, how long it is).
+- First sentence, under 15 words: the plain answer with the main reason. If something has to be fixed first, the answer is "not yet", never "yes" or "probably". Then at most three more short sentences: the facts behind it, and the next step.
+- Every day and every count of days comes from planned: the server worked them out. Say them as they are there, with what they are counted from. Don't count yourself.
+${rule ? `- Rules and prices from the outside world: only what looked_up says, as it says it. If looked_up is null, or doesn't settle it, don't state the rule from memory: name what they should check, and where.` : `- What they told you settles it. Don't bring up outside rules, requirements or prices, not even as something to check.`}
+- What they never told you, you don't know: where they are from, what papers they have, their health, their job. Living in ${countryName(p.country)} doesn't tell you their nationality: never name one, or say they need a visa, unless they told you. If the answer depends on something like that, say so with "if" in a few words, or leave it out.
+- When a fact they told you decides it, say that they told you.
+- The names of the fields (looked_up, planned...) are ours: never write them.`;
+
 const ANSWER_SYSTEM = (p: Place) => `You are Mokh, answering from the user's own records only.
 Rules:
 - The recent conversation is given so you understand follow-ups (${pick(p)(`"w ghodwa?"`, `"and tomorrow?"`)}, "and in total?").
@@ -281,10 +317,10 @@ ${VOICE(p)}`;
 
 export type UsedRecord = { id: string; kind: string; title: string; category: string | null; amountMillimes: number | null; occurredAt: string; raw: string; hours: number | null };
 /** What Mokh is doing right now, sent to the screen while the AI works. */
-export type Stage = { stage: "reading" } | { stage: "filing" } | { stage: "looking" } | { stage: "searching" } | { stage: "searching_more" } | { stage: "writing"; records?: number };
+export type Stage = { stage: "reading" } | { stage: "filing" } | { stage: "looking" } | { stage: "searching" } | { stage: "searching_more" } | { stage: "writing"; records?: number } | { stage: "photo" } | { stage: "photo_thinking"; records: number };
 
 export type ChatResult =
-  | { type: "answer"; heard?: string; known: boolean; answer: string; speak?: Speak; learned?: Learned[]; records: UsedRecord[]; memories: { id: string; text: string }[]; totalMillimes: number | null; count: number; changed?: boolean; reading?: boolean; offer?: "clear_chat" | "build"; feature?: string; links?: WebLink[] }
+  | { type: "answer"; heard?: string; known: boolean; answer: string; speak?: Speak; learned?: Learned[]; records: UsedRecord[]; memories: { id: string; text: string }[]; totalMillimes: number | null; count: number; changed?: boolean; reading?: boolean; offer?: "clear_chat" | "build"; feature?: string; links?: WebLink[]; points?: Point[]; cards?: Card[]; unread?: string; document?: boolean }
   | { type: "filed"; heard?: string; filed: Filed };
 
 /**
@@ -299,10 +335,10 @@ export async function chat(userId: string, message: string, keep = true, onStage
 async function talk(userId: string, message: string, keep: boolean, onStage: (s: Stage) => void, voice?: { alts: string[] }): Promise<{ result: ChatResult; heard?: string }> {
   const [cfg, p] = await Promise.all([aiConfig(userId), placeOf(userId)]);
   if (!cfg) throw new AiNotConfigured();
-  const can: Can = { web: canWeb(cfg), build: canBuild() };
+  const can: Can = { web: canWeb(cfg), build: canBuild(), see: canSee(cfg) };
   const d = await db();
   const [app_features, history, mods, memories, [me]] = await Promise.all([can.build ? buildNews((iso) => localText(new Date(iso), p)) : undefined, recentTurns(userId, 30, Math.max(1, MAX_LINE - message.length)), modulesOf(userId), allMemories(userId), d.select({ name: schema.users.name }).from(schema.users).where(eq(schema.users.id, userId)).limit(1)]);
-  const user_name = me?.name;
+  const user_name = me?.name && me.name[0].toUpperCase() + me.name.slice(1);
   const asked = new Date();
   // Home lines that only file something stay off the Talk conversation; anything Mokh answers is kept.
   const remember = async (text: string, ids: string[] = [], filed = false) => {
@@ -453,32 +489,55 @@ async function talk(userId: string, message: string, keep: boolean, onStage: (s:
       entries: rows.slice(0, 80).map((e) => ({ id: e.id, date_local: localText(e.at, p), values: e.data })),
     });
   }
+  // Something they plan: what falls on those days and how far their own dates are from it, worked out here; then the outside rule, looked up.
+  const today = localText(new Date(), p).slice(0, 10), day = (s?: string | null) => (s && /^\d{4}-\d{2}-\d{2}/.test(s) && datesIn(s.slice(0, 10)).size ? s.slice(0, 10) : null);
+  const from = day(plan.planned?.from), to = day(plan.planned?.to) ?? from, span = from && to && to >= from && to >= today ? { from, to } : null;
+  const facts = memories.map((m) => m.text), rule = onlyQuestion(plan.planned?.look_up ?? "");
+  const planned = plan.planned && span ? { ...span, ...datesAround(facts, span, today), during: await remindersDuring(userId, p, span) } : undefined;
+  let links: WebLink[] = [], looked_up: { question: string; found: string } | null = null;
+  if (rule && can.web && safeToSearch(rule, user_name, facts)) {
+    onStage({ stage: "searching" });
+    const web = await searchWeb(cfg, p, rule, plan.lang, false, onStage);
+    if (web.links.length) [links, looked_up] = [web.links.slice(0, 2), { question: rule, found: web.answer }]; // no page behind it: not a source
+  }
   onStage({ stage: "writing", records: byId.size });
 
   // The records need the room here, so a pasted text gets less of it.
   const turns = history.length > 15_000 ? await recentTurns(userId, 30, Math.min(8000, Math.max(1, MAX_LINE - message.length))) : history;
-  const ans = await askJson(cfg, {
-    system: ANSWER_SYSTEM(p),
-    prompt: `${nowLine(p)}.\nRecent conversation (oldest first):\n${turns || "(none)"}\n\nQuestion:\n${message}`,
-    context: JSON.stringify({ results, user_name, about_user: factLines(memories, message, ROOM - message.length - turns.length - JSON.stringify({ results, overview }).length), overview }),
-    jsonSchema: answerJson(p),
+  const extra = plan.planned ? { planned, ...(rule && { looked_up }) } : {};
+  const context = JSON.stringify({ results, ...extra, user_name, about_user: factLines(memories, message, ROOM - message.length - turns.length - JSON.stringify({ results, overview, extra }).length), overview });
+  const say = (wrong = "") => askJson(cfg, {
+    system: ANSWER_SYSTEM(p) + (plan.planned ? PLANNED(p, !!rule) : ""),
+    prompt: `${nowLine(p)}.\nRecent conversation (oldest first):\n${turns || "(none)"}\n\nQuestion:\n${message}${wrong}`,
+    context,
+    jsonSchema: answerJson(p, !!plan.planned),
     validate: Answer,
     effort: "medium",
     mock: () => mockAnswer(JSON.stringify({ results, memories: plan.use_memories ? memories : [] })),
   });
+  let ans = await say();
+  if (plan.planned) {
+    // A day he worked out himself is not trusted: he is sent back once, then the sentence goes.
+    const known = datesIn(`${context}\n${turns}\n${message}\n${today}`), stray = strayDates(ans.answer, known);
+    if (stray.length) ans = await say(`\n\nYour last answer had days that are in none of the data (${stray.join(", ")}). Answer again without them.`);
+    const kept = ans.answer.split(/(?<=[.!?])\s+/).filter((s) => !strayDates(s, known).length).join(" ");
+    if (kept !== ans.answer && strayDates(ans.answer, known).length) [ans.answer, ans.spoken] = [kept || fixed(plan.lang, "again"), ""];
+    if (!ans.used_looked_up) links = [];
+  }
 
   ans.answer = tidy(ans.answer, ans.lang ?? plan.lang);
 
   const used = ans.record_ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
   const usedMem = memories.filter((m) => fullIds(ans.memory_ids, memories).includes(m.id));
   const money = used.filter((r) => r.amountMillimes != null);
-  await remember(ans.answer, [...used.map((r) => r.id), ...usedMem.map((m) => m.id)]);
+  await remember(packLinks(ans.answer, links), [...used.map((r) => r.id), ...usedMem.map((m) => m.id)]);
   const result: ChatResult = {
     type: "answer",
     known: ans.known,
     answer: ans.answer,
     speak: speakFor(ans.lang ?? plan.lang, ans.answer, ans.spoken),
     learned: await learn(),
+    links,
     records: used,
     memories: usedMem,
     totalMillimes: money.length ? money.reduce((s, r) => s + (r.amountMillimes ?? 0), 0) : null,
@@ -591,6 +650,18 @@ async function lookup(userId: string, p: Place, q: z.infer<typeof Plan>["queries
   return out;
 }
 
+/** Their reminders on those days, monthly and yearly ones included. What comes back every day or week can't get in the way of a plan. */
+async function remindersDuring(userId: string, p: Place, span: Span) {
+  const d = await db(), R = schema.reminders;
+  const start = fromLocal(`${span.from}T00:00`, p), end = new Date(fromLocal(`${span.to}T00:00`, p).getTime() + 24 * 3600e3);
+  const rows = await d.select().from(R).where(and(eq(R.userId, userId), isNull(R.doneAt), isNull(R.moduleId), notInArray(R.repeat, ["daily", "weekly"]), lt(R.dueAt, end))).limit(500);
+  return rows.flatMap((r) => {
+    let at: Date | null = r.dueAt;
+    for (let i = 0; at && at < start && i < 2000; i++) at = advance(at, r.repeat, p);
+    return at && at >= start && at < end ? [{ text: decrypt(r.textEnc), at: localText(at, p), repeat: r.repeat }] : [];
+  }).slice(0, 30);
+}
+
 export async function allMemories(userId: string) {
   const d = await db();
   const rows = await d.select().from(schema.memories).where(and(eq(schema.memories.userId, userId), isNull(schema.memories.deletedAt))).orderBy(desc(schema.memories.createdAt)).limit(3000);
@@ -622,7 +693,7 @@ export function factLines(memories: Awaited<ReturnType<typeof allMemories>>, nea
 const fullIds = (ids: string[], memories: { id: string }[]) => ids.flatMap((x) => (x.length >= 8 ? memories.find((m) => m.id.startsWith(x.slice(0, 8)))?.id ?? [] : []));
 
 const plain = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-const SECRET = /\b(password|passcode|pin( code)?|cvv|mot de passe|code pin)\b|\d{12,}/i;
+export const SECRET = /\b(password|passcode|pin( code)?|cvv|mot de passe|code pin)\b|\d{12,}/i;
 
 /** Keeps the facts Mokh picked up. A fact that replaces an older one retires it (soft delete). */
 export async function saveLearned(userId: string, learned: z.infer<typeof Plan>["learned"], known: { id: string; text: string }[], captureId: string | null, many: number): Promise<Learned[]> {
@@ -671,13 +742,15 @@ export async function recentTurns(userId: string, n: number, room = 0): Promise<
   const lines = rows.reverse().map((r) => ({ ...r, text: tidy(unpackLinks(decrypt(r.textEnc)).text, tunisian(p) ? "darija" : "other") }));
   // The last pasted text stays whole for a few turns, so "sum it up" right after it works.
   const pasted = room ? lines.slice(-6).findLast((r) => r.role === "user" && r.text.length > LONG_LINE) : undefined;
+  // So does what he last said, when it was long (what was on a photo, a plan): "remind me of that" needs all of it.
+  const said = lines.findLast((r) => r.role === "mokh");
   return lines
-    .map((r) => `${r.role === "user" ? "User" : "Mokh"} (${localText(r.createdAt, p)}): ${brief(r.text, r === pasted ? Math.max(400, room) : room && (pasted || room < MAX_LINE - LONG_LINE) ? 250 : 400)}`)
+    .map((r) => `${r.role === "user" ? "User" : "Mokh"} (${localText(r.createdAt, p)}): ${brief(r.text, r === pasted ? Math.max(400, room) : r === said ? 2500 : room && (pasted || room < MAX_LINE - LONG_LINE) ? 250 : 400)}`)
     .join("\n");
 }
 
 /** What the user has, in counts and a few latest items, so Mokh never thinks the data is empty when it isn't. */
-async function dataOverview(userId: string, p: Place, mods: ModuleRow[]) {
+export async function dataOverview(userId: string, p: Place, mods: ModuleRow[]) {
   const d = await db();
   const kinds = await d
     .select({ kind: schema.records.kind, n: count() })
@@ -726,7 +799,7 @@ async function dataOverview(userId: string, p: Place, mods: ModuleRow[]) {
 const undoSpoken = (n: number) => (n ? (n === 1 ? "فسخت آخر حاجة زدتها." : `فسخت آخر ${n} حاجات زدتهم.`) : "ما لقيت شي زدتو في الأربعة و عشرين ساعة لخرة باش نفسخو.");
 const FALLBACK_SPOKEN = "ما فهمتكش مليح. عاودلي بطريقة أخرى؟";
 /** A few Arabic letters slipped into Latin Darija are respelled; every other language is left as written. */
-const tidy = (text: string, lang: string) => (lang === "darija" ? latinDarija(text) : text);
+export const tidy = (text: string, lang: string) => (lang === "darija" ? latinDarija(text) : text);
 /** Fixed lines about building a feature: [shown, read aloud]. */
 function buildText(lang: string, what: "home" | "offer" | "started", feature = ""): [string, string] {
   if (what === "home") {

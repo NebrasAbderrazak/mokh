@@ -9,6 +9,8 @@ Tell Mokh what you spend, who owes you, what to remember and when to remind you,
 - **Memory**: where the passport is, birthdays, sizes
 - **Habits and trackers** you invent by asking
 - **Talk**: ask "how much did I spend on coffee this month?" and get the real sum, counted by the server, not guessed by the AI
+- **Photos**: show him a contract, a letter or a food label. He says what matters and quotes the printed words. Nothing is saved until you tap
+- **Plans**: ask "can I go away from 12 to 15 February?" and he checks it against what you told him
 - Works in any language your AI speaks, with extra care for Tunisian Darija, French and English
 
 It is one person's app: the first account owns the copy. It installs on your phone from the browser, with no app store.
@@ -21,6 +23,8 @@ You need a small server, a domain and your own AI. **[INSTALL.md](INSTALL.md)** 
 
 - It lives in a database on your server. What you type, your notes, reminders and facts are encrypted in it.
 - When Mokh reads or answers, the text he needs goes to the AI you connected. Nothing goes to the people who made El Mokh.
+- A photo goes to that AI too, and isn't kept on your server.
+- Internet search is off until you turn it on, and Anthropic charges a little extra for it. Then only search words go out, not your records.
 - Notifications travel through Apple's, Google's or Mozilla's push service, encrypted so that only your phone can read them.
 - Optional, off until you add a key: Groq (turns your voice into text) and Azure (a Tunisian voice).
 

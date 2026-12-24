@@ -2,7 +2,7 @@ import "server-only";
 import { and, eq, lt } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { decrypt, encrypt } from "./crypto";
-import { AiFailed, AiLimit, AiNotConfigured } from "./ai/provider";
+import { AiCant, AiFailed, AiLimit, AiNotConfigured } from "./ai/provider";
 import type { Stage } from "./ai/chat";
 
 /** What the screen shows when a line could not be handled. Never a raw error. */
@@ -10,6 +10,7 @@ export type LineError = { code: "no_ai" | "ai_down" | "server"; retry: boolean; 
 
 export function classify(e: unknown): LineError {
   if (e instanceof AiNotConfigured) return { code: "no_ai", retry: false, message: "No AI is connected yet. Connect one in Settings and I'll file it." };
+  if (e instanceof AiCant) return { code: "ai_down", retry: false, message: e.message };
   if (e instanceof AiLimit) return { code: "ai_down", retry: true, message: e.message };
   if (e instanceof AiFailed) return { code: "ai_down", retry: true, message: "Couldn't reach Mokh's AI." };
   console.error("line failed", (e as Error)?.name); // never the text or the data
@@ -57,7 +58,7 @@ export function streamLine<T>(userId: string, clientId: string, run: (onStage: (
 const T = schema.clientRequests;
 
 /** Runs `run` at most once per (user, client id) and stores the result, encrypted. */
-async function once<T>(userId: string, clientId: string, run: () => Promise<T>, depth = 0): Promise<T> {
+export async function once<T>(userId: string, clientId: string, run: () => Promise<T>, depth = 0): Promise<T> {
   const d = await db();
   if (Math.random() < 0.05) await d.delete(T).where(lt(T.createdAt, new Date(Date.now() - 7 * 864e5)));
   const [claimed] = await d.insert(T).values({ userId, clientId }).onConflictDoNothing().returning({ id: T.id });

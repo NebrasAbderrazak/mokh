@@ -1,5 +1,6 @@
 "use client";
 import { BASE } from "./base";
+import type { Shot } from "./shrink";
 
 /**
  * Every line typed on Home or in Talk goes through here. It is saved on the device first, then sent
@@ -111,15 +112,18 @@ async function pump() {
 
 type Sent = { ok: true; data: unknown } | { ok: false; retry: boolean; message: string };
 
-async function sendOnce(item: Item, onStage: (s: { stage: string; records?: number }) => void): Promise<Sent> {
+/** A photo goes straight out: it is never written on the phone, so it can't wait there for later. */
+export const sendPhoto = (id: string, text: string, image: Shot, onStage: (s: { stage: string; records?: number }) => void) => sendOnce({ id, route: "photo", text, image }, onStage);
+
+async function sendOnce(item: Pick<Item, "id" | "text" | "voice"> & { route: Route | "photo"; image?: Shot }, onStage: (s: { stage: string; records?: number }) => void): Promise<Sent> {
   if (!navigator.onLine) return { ok: false, retry: true, message: "You're offline." };
   const ctrl = new AbortController();
-  const kill = setTimeout(() => ctrl.abort(), 150_000);
+  const kill = setTimeout(() => ctrl.abort(), item.image ? 280_000 : 150_000);
   try {
     const res = await fetch(`${BASE}/api/${item.route}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
-      body: JSON.stringify({ text: item.text, id: item.id, voice: item.voice }),
+      body: JSON.stringify({ text: item.text, id: item.id, voice: item.voice, image: item.image }),
       signal: ctrl.signal,
     });
     if (res.status === 401) return { ok: false, retry: false, message: "You were signed out. Sign in again and I'll send it." };
@@ -160,6 +164,8 @@ export function stageText(stage: string | undefined, records?: number) {
     case "searching_more": return "Trying other words";
     case "looking": return "Looking through your records";
     case "writing": return records ? `Writing, from ${records} record${records === 1 ? "" : "s"}` : "Writing";
+    case "photo": return "Looking at your photo";
+    case "photo_thinking": return records ? `Read ${records} words. Checking what matters` : "Thinking about it";
     default: return "Reading";
   }
 }
